@@ -1,13 +1,5 @@
 version: 2
 updates:
-  - package-ecosystem: npm
-    directory: /cloudflare-worker
-    schedule:
-      interval: weekly
-    groups:
-      worker-deps:
-        patterns:
-          - "*"
   - package-ecosystem: pip
     directory: /
     schedule:

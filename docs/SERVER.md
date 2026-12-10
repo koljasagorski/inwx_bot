@@ -47,6 +47,12 @@ into one session.
   HTTP 400 "required at least one domain", not 403); no real order has been
   placed yet.
 
+### 2026-12-10: Cloudflare Worker removed
+
+- Deleted the Worker script `inwx-bot` (INWX, dry run, no credentials, only a
+  workers.dev URL, no routes) and removed `cloudflare-worker/` from the repo.
+  Its KV namespace `INWX_BOT` (old dry-run state) was left in place.
+
 ## Rollback to INWX
 
 ```
