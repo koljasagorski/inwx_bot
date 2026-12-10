@@ -4,13 +4,9 @@ Checks a list of domains and automatically registers the ones that become
 free. Since 2026-12-10 the CLI script uses the **Scaleway registrar API**
 (Domains & DNS) instead of INWX. The repository keeps its old name.
 
-There are two ways to run it:
-
-- **CLI script** (this document, production): `check_domain.py`, run hourly
-  by cron on Proxmox CT 209 `inwx-bot` (see "Deployment" below).
-- **Cloudflare Worker** ([`cloudflare-worker/`](cloudflare-worker/README.md)):
-  an older, still INWX-based prototype with a dashboard. It is deployed in
-  dry-run mode without INWX credentials and therefore never buys anything.
+It runs as a CLI script, `check_domain.py`, hourly by cron on Proxmox
+CT 209 `inwx-bot` (see "Deployment" below). The former Cloudflare Worker
+variant (INWX, dry run only) was removed on 2026-12-10.
 
 ## How a run works
 
