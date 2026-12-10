@@ -1,62 +1,91 @@
-This project is a bot for [INWX.de](https://github.com/inwx) that checks the availability of domains. If a domain is available, the bot automatically registers it through the INWX API.
+# Domain bot
+
+Checks a list of domains and automatically registers the ones that become
+free. Since 2026-12-10 the CLI script uses the **Scaleway registrar API**
+(Domains & DNS) instead of INWX. The repository keeps its old name.
 
 There are two ways to run it:
 
-- **CLI script** (this document): a Python script you run on demand or via cron.
-- **Cloudflare Worker** (serverless, scheduled): see
-  [`cloudflare-worker/`](cloudflare-worker/README.md). It runs on a Cron
-  Trigger, stores the domain list and results in Workers KV, and needs no
-  server of your own.
+- **CLI script** (this document, production): `check_domain.py`, run hourly
+  by cron on Proxmox CT 209 `inwx-bot` (see "Deployment" below).
+- **Cloudflare Worker** ([`cloudflare-worker/`](cloudflare-worker/README.md)):
+  an older, still INWX-based prototype with a dashboard. It is deployed in
+  dry-run mode without INWX credentials and therefore never buys anything.
 
-## install dependencies
+## How a run works
+
+1. Read `domains.txt` (one domain per line; blank lines and lines starting
+   with `#` are ignored, so `#` comments a domain out).
+2. Query Scaleway `GET /domain/v2beta1/search-domains` in batches of 10
+   with `strict_search=true`.
+3. For every domain that is available, buy it with
+   `POST /domain/v2beta1/buy-domains` (one order per domain, owner =
+   `SCW_OWNER_CONTACT_ID`, 1 year, auto renew) — unless a guard applies.
+4. Write `domain_status.csv`, `state.json` and `log.txt`; exit code 1 if
+   any search or order failed (Cronitor alerts on that).
+
+Purchase guards:
+
+| Guard | Behaviour |
+|-------|-----------|
+| exact match | buy only if the response contains exactly the requested name, `available=true` and a `create` offer; a name missing from the response is an error |
+| price cap | domains above `max_price_eur` (default 50) are reported as `over_price_cap`, never bought |
+| no double order | ordered domains are stored in `state.json` and never ordered again (Scaleway registers asynchronously) |
+| retry pause | a failed order is retried only after `retry_failed_hours` (default 24) |
+| lock | `.check_domain.lock` prevents overlapping runs |
+| dry run | `dry_run=true` (the default) only reports `would_buy` |
+
+Known limitation: `.it` needs an IT PIN (Codice Fiscale, VAT number or
+passport/ID number) on the owner contact; without it the order fails and is
+retried after the pause.
+
+## Setup
+
 ```
-pip install -r requirements.txt
-```
-
-## change access data
-Fill in your access data into `.env.sample` and rename it to `.env`.
-
-Most of the required data to buy a domain will be fetched automatically.
-If you want to use custom parameters fill in the data in the `.env` and pass it to the buy function.
-
-## prepare domain list
-Copy `domains.txt.sample` to `domains.txt` and add one domain per line:
-```
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+cp .env.sample .env            # fill in the values
 cp domains.txt.sample domains.txt
+venv/bin/python check_domain.py
 ```
 
-## start script
+The API key should belong to a dedicated IAM application whose only policy
+is the permission set `DomainsDNSFullAccess` on the project.
+
+## Configuration (`.env`)
+
+| Variable               | Default             | Description                                   |
+|------------------------|---------------------|-----------------------------------------------|
+| `SCW_SECRET_KEY`       | —                   | Scaleway API secret key (required)            |
+| `SCW_PROJECT_ID`       | —                   | Project for orders and billing (required)     |
+| `SCW_OWNER_CONTACT_ID` | —                   | Registrar contact used as owner (required)    |
+| `dry_run`              | `true`              | Report only, never buy                        |
+| `max_price_eur`        | `50`                | Price cap per domain                          |
+| `auto_renew`           | `true`              | Auto renew on purchased domains               |
+| `retry_failed_hours`   | `24`                | Pause after a failed order                    |
+| `domains_file`         | `domains.txt`       | Input list                                    |
+| `csv_file`             | `domain_status.csv` | Result CSV                                    |
+| `state_file`           | `state.json`        | Ordered / failed domains                      |
+| `log_file`             | `log.txt`           | Log file                                      |
+
+## Deployment
+
+Production runs on the home Proxmox `prxmx` (10.0.0.144), CT 209 `inwx-bot`
+(Debian 13, 10.0.0.163). The container has no git: files are copied to
+`/opt/inwx_bot`, Python venv in `/opt/inwx_bot/venv`, `.env` only on the
+server. root crontab:
+
 ```
-python check_domain.py
+0 * * * * cd /opt/inwx_bot && /usr/local/bin/cronitor exec <monitor> /opt/inwx_bot/venv/bin/python check_domain.py
 ```
 
-Output: live status per domain on stdout, a summary table, and a CSV
-report (`domain_status.csv` by default). Detailed logs are written to
-`log.txt`.
+Access: `ssh proxmox-lead` (host) → `pct exec 209 -- …`. Changes on the
+server are recorded in [`docs/SERVER.md`](docs/SERVER.md).
 
-## configuration
+## Development
 
-The following environment variables are recognised (all optional except
-`username` / `password`):
-
-| Variable            | Default              | Description                              |
-|---------------------|----------------------|------------------------------------------|
-| `username`          | —                    | INWX login                               |
-| `password`          | —                    | INWX password                            |
-| `ns1`, `ns2`        | —                    | Optional nameservers used on purchase    |
-| `domains_file`      | `domains.txt`        | Path to the input domain list            |
-| `csv_file`          | `domain_status.csv`  | Path to the result CSV                   |
-| `log_file`          | `log.txt`            | Path to the log file                     |
-| `api_delay_seconds` | `1.0`                | Delay between API calls (rate limiting)  |
-
-## development
-
-Install dev dependencies and run the tests / linter:
 ```
 pip install -r requirements-dev.txt
 pytest
 ruff check .
 ```
-
-## todo
-- [ ] Implement the optional arguments for domain registration

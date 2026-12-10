@@ -12,3 +12,6 @@ __pycache__/
 # Wrangler local cache / state (should never be committed)
 .wrangler/
 node_modules/
+state.json
+state.json.tmp
+.check_domain.lock

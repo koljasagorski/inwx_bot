@@ -1,29 +1,54 @@
+"""Domain bot: checks a list of domains at the Scaleway registrar and buys free ones.
+
+Runs on demand or from cron. Every purchase goes through these guards:
+- exact match only: the registrar must answer for exactly the requested name,
+  report it available and offer a "create" action
+- price cap: domains above ``max_price_eur`` are reported, never bought
+- one order per domain; ordered domains are remembered in the state file and
+  never ordered twice (Scaleway registers asynchronously)
+- a failed order is not retried for ``retry_failed_hours``
+- a lock file prevents two runs from overlapping
+- ``dry_run=true`` reports what would be bought without buying
+"""
+
 import csv
+import fcntl
+import json
 import logging
 import os
 import sys
-import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from dotenv import load_dotenv
-from INWX.Domrobot import ApiClient
+import requests
+from dotenv import find_dotenv, load_dotenv
 
-load_dotenv()
+# .env and all data files are resolved relative to the working directory.
+load_dotenv(find_dotenv(usecwd=True))
 
+API_BASE = os.getenv("scw_api_url", "https://api.scaleway.com/domain/v2beta1")
 LOG_FILE = os.getenv("log_file", "log.txt")
 DOMAINS_FILE = os.getenv("domains_file", "domains.txt")
 CSV_FILE = os.getenv("csv_file", "domain_status.csv")
-API_DELAY_SECONDS = float(os.getenv("api_delay_seconds", "1.0"))
+STATE_FILE = os.getenv("state_file", "state.json")
+LOCK_FILE = os.getenv("lock_file", ".check_domain.lock")
+SEARCH_BATCH_SIZE = 10  # API maximum per search request
+REQUEST_TIMEOUT = 30
 
-api_client = ApiClient(api_url=ApiClient.API_LIVE_URL, debug_mode=False)
+
+def env_bool(name, default):
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
-class InwxApiError(Exception):
-    def __init__(self, code, msg, context=""):
-        self.code = code
+class ScalewayApiError(Exception):
+    def __init__(self, status, msg, context=""):
+        self.status = status
         self.msg = msg
         self.context = context
-        super().__init__(f"API error {context}. Code: {code}, Message: {msg}")
+        super().__init__(f"API error {context}. HTTP {status}: {msg}")
 
 
 def setup_logging():
@@ -41,193 +66,249 @@ def setup_logging():
     root.addHandler(console)
 
 
-def _call(action, params=None, context=""):
-    """Wrapper around api_client.call_api that enforces a successful response."""
-    result = api_client.call_api(action, params or {})
-    code = result.get("code")
-    if code == 1000:
-        return result
-    msg = result.get("msg", "")
-    logging.error("API error %s. Code: %s, Message: %s", context, code, msg)
-    raise InwxApiError(code, msg, context)
+class ScalewayRegistrar:
+    def __init__(self, secret_key, project_id, owner_contact_id, session=None):
+        self.project_id = project_id
+        self.owner_contact_id = owner_contact_id
+        self.session = session or requests.Session()
+        self.session.headers.update({"X-Auth-Token": secret_key})
 
+    def _request(self, method, path, context, **kwargs):
+        resp = self.session.request(method, f"{API_BASE}{path}", timeout=REQUEST_TIMEOUT, **kwargs)
+        if resp.status_code >= 400:
+            try:
+                body = resp.json()
+                msg = body.get("message") or json.dumps(body)
+            except ValueError:
+                msg = resp.text[:300]
+            raise ScalewayApiError(resp.status_code, msg, context)
+        return resp.json()
 
-def login(username, password):
-    result = api_client.login(username, password)
-    if result.get("code") != 1000:
-        raise InwxApiError(result.get("code"), result.get("msg", ""), "during login")
-    logging.info("Login successful.")
-    return result
+    def search(self, domains):
+        """Return {domain: AvailableDomain dict} for up to 10 domains (exact names only)."""
+        params = [("domains", d) for d in domains]
+        params.append(("strict_search", "true"))
+        data = self._request("GET", "/search-domains", "during domain search", params=params)
+        return {
+            entry.get("domain", "").lower(): entry
+            for entry in data.get("available_domains", [])
+        }
 
-
-def is_domain_free(domain_name):
-    result = _call("domain.check", {"domain": domain_name}, "during domain check")
-    return bool(result["resData"]["domain"][0].get("avail", False))
-
-
-def get_account_info():
-    result = _call("account.info", context="while fetching account info")
-    logging.info("Account info retrieved successfully.")
-    return result["resData"]
-
-
-def buy_domain(buy_params):
-    """Buy a domain (returns (success, code, msg))."""
-    result = api_client.call_api("domain.create", buy_params)
-    code = result.get("code")
-    msg = result.get("msg", "")
-    if code == 1000:
-        logging.info("Domain %s purchased successfully.", buy_params["domain"])
-        return True, code, msg
-    logging.error(
-        "Failed to purchase domain %s. Code: %s, Message: %s",
-        buy_params["domain"], code, msg,
-    )
-    return False, code, msg
-
-
-def print_live_status(idx, total, domain, status, detail=""):
-    prefix = f"[{idx}/{total}] {domain:<40}"
-    line = f"{prefix} → {status}"
-    if detail:
-        line += f" — {detail}"
-    print(line)
+    def buy(self, domain, auto_renew):
+        body = {
+            "domains": [domain],
+            "duration_in_years": 1,
+            "project_id": self.project_id,
+            "owner_contact_id": self.owner_contact_id,
+            "auto_renew": auto_renew,
+        }
+        return self._request("POST", "/buy-domains", "during purchase", json=body)
 
 
 def load_domains(path):
+    """Read the domain list. Blank lines and lines starting with '#' are skipped."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Domain list file not found: {path}")
+    domains = []
+    seen = set()
     with p.open(encoding="utf-8") as f:
-        return [d.strip() for d in f.read().splitlines() if d.strip()]
+        for line in f.read().splitlines():
+            name = line.strip().lower()
+            if not name or name.startswith("#") or name in seen:
+                continue
+            seen.add(name)
+            domains.append(name)
+    return domains
+
+
+def load_state(path):
+    p = Path(path)
+    if not p.is_file():
+        return {"ordered": {}, "failed": {}}
+    with p.open(encoding="utf-8") as f:
+        state = json.load(f)
+    state.setdefault("ordered", {})
+    state.setdefault("failed", {})
+    return state
+
+
+def save_state(path, state):
+    tmp = Path(f"{path}.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False, sort_keys=True)
+    tmp.replace(path)
+
+
+def offer_price_eur(entry):
+    """Price of the 'create' offer in EUR, or None if the domain can't be registered."""
+    offer = ((entry.get("tld") or {}).get("offers") or {}).get("create")
+    if not offer:
+        return None
+    price = offer.get("price") or {}
+    if price.get("currency_code", "EUR") != "EUR":
+        return None
+    return int(price.get("units", 0)) + int(price.get("nanos", 0)) / 1e9
+
+
+def to_ascii(domain):
+    """Punycode form of an IDN (the registrar may answer with either form)."""
+    try:
+        return domain.encode("idna").decode("ascii")
+    except UnicodeError:
+        return domain
+
+
+def recently_failed(state, domain, now, retry_hours):
+    failed = state["failed"].get(domain)
+    if not failed:
+        return False
+    when = datetime.fromisoformat(failed["at"])
+    return now - when < timedelta(hours=retry_hours)
+
+
+def status_row(domain, available, action, detail="", price=None):
+    return {
+        "domain": domain,
+        "available": available,
+        "action": action,
+        "detail": detail,
+        "price_eur": "" if price is None else f"{price:.2f}",
+    }
+
+
+def decide(domain, entry, state, now, cfg):
+    """Pure decision for one domain: returns (row, should_buy, price)."""
+    if entry is None:
+        return status_row(domain, None, "error", "missing in registrar response"), False, None
+    if not entry.get("available"):
+        return status_row(domain, False, "skipped", "already registered"), False, None
+    price = offer_price_eur(entry)
+    if price is None:
+        return status_row(domain, True, "skipped", "no create offer for this TLD"), False, None
+    if domain in state["ordered"]:
+        task = state["ordered"][domain].get("task_id", "")
+        return status_row(domain, True, "already_ordered", f"task {task}", price), False, price
+    if price > cfg["max_price_eur"]:
+        detail = f"price {price:.2f} EUR above cap {cfg['max_price_eur']:.2f}"
+        return status_row(domain, True, "over_price_cap", detail, price), False, price
+    if recently_failed(state, domain, now, cfg["retry_failed_hours"]):
+        detail = f"last order failed: {state['failed'][domain].get('error', '')}"
+        return status_row(domain, True, "retry_later", detail, price), False, price
+    if cfg["dry_run"]:
+        return status_row(domain, True, "would_buy", "dry run", price), False, price
+    return None, True, price
+
+
+def buy_one(registrar, domain, price, state, now, auto_renew):
+    try:
+        order = registrar.buy(domain, auto_renew)
+    except (ScalewayApiError, requests.RequestException) as e:
+        logging.error("Failed to order domain %s: %s", domain, e)
+        state["failed"][domain] = {"at": now.isoformat(), "error": str(e)[:300]}
+        return status_row(domain, True, "purchase_failed", str(e), price)
+    task_id = order.get("task_id", "")
+    state["ordered"][domain] = {"at": now.isoformat(), "task_id": task_id, "price_eur": price}
+    state["failed"].pop(domain, None)
+    logging.info("Domain %s ordered (%.2f EUR), task %s.", domain, price, task_id)
+    return status_row(domain, True, "ordered", f"task {task_id}", price)
+
+
+def run(registrar, domains, state, cfg, now=None):
+    now = now or datetime.now(timezone.utc)
+    statuses = []
+    for start in range(0, len(domains), SEARCH_BATCH_SIZE):
+        batch = domains[start:start + SEARCH_BATCH_SIZE]
+        try:
+            results = registrar.search(batch)
+        except (ScalewayApiError, requests.RequestException) as e:
+            logging.error("Search failed for %s: %s", ", ".join(batch), e)
+            statuses.extend(status_row(d, None, "error", str(e)) for d in batch)
+            continue
+        for domain in batch:
+            entry = results.get(domain) or results.get(to_ascii(domain))
+            row, should_buy, price = decide(domain, entry, state, now, cfg)
+            if should_buy:
+                row = buy_one(registrar, domain, price, state, now, cfg["auto_renew"])
+            if row["action"] == "skipped" and row["detail"] == "already registered":
+                logging.info("Domain %s is not available.", domain)
+            elif row["action"] != "purchase_failed":
+                logging.info("Domain %s: %s %s", domain, row["action"], row["detail"])
+            statuses.append(row)
+    return statuses
 
 
 def write_csv(path, statuses):
     try:
         with open(path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(
-                f,
-                fieldnames=["domain", "available", "action", "detail", "api_code", "api_msg"],
+                f, fieldnames=["domain", "available", "action", "detail", "price_eur"]
             )
             writer.writeheader()
             writer.writerows(statuses)
-        print(f"\nCSV gespeichert: {path}")
     except OSError as e:
         logging.error("Failed to write CSV: %s", e)
-        print(f"\nKonnte CSV nicht schreiben: {e}")
-
-
-def process_domain(idx, total, domain, account_info, ns):
-    available = is_domain_free(domain)
-    if not available:
-        print_live_status(idx, total, domain, "NICHT VERFÜGBAR")
-        return {
-            "domain": domain,
-            "available": False,
-            "action": "skipped",
-            "detail": "already registered",
-            "api_code": 1000,
-            "api_msg": "domain not available",
-        }
-
-    print_live_status(idx, total, domain, "VERFÜGBAR", "Kaufe…")
-    buy_params = {
-        "domain": domain,
-        "registrant": account_info["defaultRegistrant"],
-        "admin": account_info["defaultAdmin"],
-        "tech": account_info["defaultTech"],
-        "billing": account_info["defaultBilling"],
-    }
-    if ns:
-        buy_params["ns"] = ns
-
-    success, code, msg = buy_domain(buy_params)
-    if success:
-        print_live_status(idx, total, domain, "GEKAUFT", "Command completed successfully")
-        return {
-            "domain": domain,
-            "available": True,
-            "action": "purchased",
-            "detail": "success",
-            "api_code": code,
-            "api_msg": msg,
-        }
-    print_live_status(idx, total, domain, "KAUF FEHLGESCHLAGEN", f"Code {code}: {msg}")
-    return {
-        "domain": domain,
-        "available": True,
-        "action": "purchase_failed",
-        "detail": f"Code {code}: {msg}",
-        "api_code": code,
-        "api_msg": msg,
-    }
 
 
 def print_summary(statuses):
-    print("\nZusammenfassung:")
-    header = f"{'Domain':40} {'Avail':5} {'Action':16} {'Detail'}"
+    header = f"{'Domain':40} {'Avail':5} {'Action':16} {'Price':>8} Detail"
     print(header)
     print("-" * len(header))
     for s in statuses:
         avail = {True: "yes", False: "no"}.get(s["available"], "-")
-        detail = s["detail"] or ""
-        print(f"{s['domain']:40} {avail:5} {s['action']:16} {detail}")
+        print(f"{s['domain']:40} {avail:5} {s['action']:16} {s['price_eur']:>8} {s['detail']}")
+
+
+def load_config():
+    missing = [
+        name for name in ("SCW_SECRET_KEY", "SCW_PROJECT_ID", "SCW_OWNER_CONTACT_ID")
+        if not os.getenv(name)
+    ]
+    if missing:
+        raise ValueError(f"Missing environment variables: {', '.join(missing)}")
+    return {
+        "secret_key": os.environ["SCW_SECRET_KEY"],
+        "project_id": os.environ["SCW_PROJECT_ID"],
+        "owner_contact_id": os.environ["SCW_OWNER_CONTACT_ID"],
+        "dry_run": env_bool("dry_run", True),
+        "auto_renew": env_bool("auto_renew", True),
+        "max_price_eur": float(os.getenv("max_price_eur", "50")),
+        "retry_failed_hours": float(os.getenv("retry_failed_hours", "24")),
+    }
 
 
 def main():
     setup_logging()
-    statuses = []
-    logged_in = False
+    lock = open(LOCK_FILE, "w")
     try:
-        username = os.getenv("username")
-        password = os.getenv("password")
-        if not username or not password:
-            raise ValueError("Username or password not set in environment variables.")
-        login(username, password)
-        logged_in = True
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logging.warning("Another run is still active, exiting.")
+        return 0
 
-        account_info = get_account_info()
-        ns = [v for v in (os.getenv("ns1"), os.getenv("ns2")) if v]
-
+    try:
+        cfg = load_config()
         domains = load_domains(DOMAINS_FILE)
-        total = len(domains)
-        if total == 0:
-            print(f"Keine Domains in {DOMAINS_FILE} gefunden.")
-            return
-
-        print(f"Prüfe {total} Domains bei INWX …\n")
-
-        for i, domain in enumerate(domains, start=1):
-            if i > 1 and API_DELAY_SECONDS > 0:
-                time.sleep(API_DELAY_SECONDS)
-            try:
-                statuses.append(process_domain(i, total, domain, account_info, ns))
-            except Exception as e:
-                print_live_status(i, total, domain, "FEHLER", str(e))
-                statuses.append({
-                    "domain": domain,
-                    "available": None,
-                    "action": "error",
-                    "detail": str(e),
-                    "api_code": None,
-                    "api_msg": None,
-                })
-
-    except Exception as e:
+        state = load_state(STATE_FILE)
+    except (ValueError, OSError, json.JSONDecodeError) as e:
         logging.error("An error occurred: %s", e)
-        print(f"\nAbbruch: {e}")
-    finally:
-        if logged_in:
-            try:
-                api_client.logout()
-                logging.info("Logout successful.")
-            except Exception as e:
-                logging.warning("Logout failed: %s", e)
+        print(f"Abbruch: {e}", file=sys.stderr)
+        return 1
 
-    if statuses:
-        print_summary(statuses)
-        write_csv(CSV_FILE, statuses)
+    registrar = ScalewayRegistrar(cfg["secret_key"], cfg["project_id"], cfg["owner_contact_id"])
+    logging.info(
+        "Run started: %d domains, dry_run=%s, max_price_eur=%.2f",
+        len(domains), cfg["dry_run"], cfg["max_price_eur"],
+    )
+    statuses = run(registrar, domains, state, cfg)
+    save_state(STATE_FILE, state)
+    write_csv(CSV_FILE, statuses)
+    print_summary(statuses)
+
+    failed = [s for s in statuses if s["action"] in ("error", "purchase_failed")]
+    logging.info("Run finished: %d checked, %d errors.", len(statuses), len(failed))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
